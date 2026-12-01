@@ -2,6 +2,23 @@
   "name": "iraspa-webgpu",
   "version": "0.1.0",
   "description": "WebGPU crystallographic viewer inspired by iRASPA",
+  "keywords": [
+    "webgpu",
+    "crystallography",
+    "molecular-visualization",
+    "cif",
+    "mof",
+    "iraspa"
+  ],
+  "homepage": "https://github.com/iRASPA/iRASPA-WebGPU#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iRASPA/iRASPA-WebGPU.git",
+    "directory": "packages/iraspa-webgpu"
+  },
+  "bugs": {
+    "url": "https://github.com/iRASPA/iRASPA-WebGPU/issues"
+  },
   "type": "module",
   "main": "./dist/iraspa-webgpu.iife.js",
   "module": "./dist/iraspa-webgpu.js",
