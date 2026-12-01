@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyiraspa"
+dynamic = ["version"]
+description = "Jupyter frontend for iRASPA-WebGPU (WebGPU crystallographic viewer)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "David Dubbeldam" },
+    { name = "Jocelyne Vreede" },
+    { name = "Sofia Calero" },
+    { name = "Thijs J.H. Vlugt" },
+]
+requires-python = ">=3.9"
+dependencies = ["ipython"]
+keywords = [
+    "crystallography",
+    "molecular-visualization",
+    "webgpu",
+    "jupyter",
+    "cif",
+    "mof",
+    "iraspa",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: IPython",
+    "Framework :: Jupyter",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+[project.urls]
+Homepage = "https://github.com/iraspa/iRASPA-WebGPU"
+Repository = "https://github.com/iraspa/iRASPA-WebGPU"
+Issues = "https://github.com/iraspa/iRASPA-WebGPU/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "pyiraspa.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pyiraspa*"]
+
+[tool.setuptools.package-data]
+pyiraspa = ["static/*", "data/*", "symmetry/*.json"]

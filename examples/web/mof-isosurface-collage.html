@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>IRMOF-1 &amp; Cu-BTC — transparent isosurfaces</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f0f0f0; }
+      #viewer { width: 1100px; height: 560px; background: #fff; border: 1px solid #ccc; position: relative; }
+      p { max-width: 1100px; color: #333; }
+    </style>
+  </head>
+  <body>
+    <h1>IRMOF-1 &amp; Cu-BTC — side-by-side transparent isosurfaces</h1>
+    <p>
+      Two CIFs in one collage, each with a synthetic atom-centered density and
+      isosurface opacity <strong>0.5</strong>.
+    </p>
+    <div id="viewer"></div>
+    <script src="./iraspa-webgpu.js?v=37"></script>
+    <script>
+      (async function () {
+        const [irmof, cubtc] = await Promise.all([
+          fetch("../data/IRMOF-1.cif").then((r) => r.text()),
+          fetch("../data/Cu-BTC.cif").then((r) => r.text()),
+        ]);
+        const api = window.iRASPA;
+        if (!api || !api.createViewer) {
+          throw new Error("iRASPA IIFE failed to load");
+        }
+        const viewer = api.createViewer("viewer", {
+          width: 1100,
+          height: 560,
+          background: "white",
+        });
+        window.__viewer = viewer;
+        await viewer.ready();
+
+        const style = { sphere: { scale: 0.28 }, stick: { radius: 0.1 } };
+        const volOpts = { resolution: 28, sigma: 1.6 };
+
+        viewer.addModel(irmof, "cif", "IRMOF-1");
+        viewer.setStyle(style);
+        viewer.setVolume(volOpts);
+        {
+          const vol = viewer.sceneList.allMovies()[0].currentFrame().volume;
+          viewer.setIsosurface({
+            isolevel: vol.average * 1.15,
+            opacity: 0.5,
+            color: "#5eb3e8",
+            colorBack: "#f0a060",
+          });
+        }
+
+        viewer.addModel(cubtc, "cif", "Cu-BTC");
+        viewer.setStyle(style);
+        viewer.setVolume(volOpts);
+        {
+          const vol = viewer.sceneList.allMovies()[1].currentFrame().volume;
+          viewer.setIsosurface({
+            isolevel: vol.average * 1.15,
+            opacity: 0.5,
+            color: "#6bcf8e",
+            colorBack: "#e8a0c8",
+          });
+        }
+
+        viewer.arrangeCollage(10);
+        viewer.setMovieLabels(true);
+        viewer.addUnitCell();
+        viewer.setToolbar(true);
+        viewer.zoomTo();
+      })().catch((err) => {
+        document.getElementById("viewer").innerHTML =
+          "<pre style='color:#a00;padding:12px'>" + err + "</pre>";
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

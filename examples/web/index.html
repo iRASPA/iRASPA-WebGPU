@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>iRASPA-WebGPU example</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #f4f4f4; font-family: system-ui, sans-serif; }
+      #app { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+      #viewer { width: 720px; height: 540px; background: #fff; border: 1px solid #ccc; }
+      p { color: #444; max-width: 720px; }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <h1>iRASPA-WebGPU</h1>
+      <p>WebGPU crystallographic viewer (CIF demo). Drag to rotate, shift-drag to pan, scroll to zoom.</p>
+      <div id="viewer"></div>
+    </div>
+    <script type="module">
+      import { Viewer } from "../../packages/iraspa-webgpu/src/index.ts";
+
+      const cif = await fetch("../data/demo.cif").then((r) => r.text());
+      const viewer = await Viewer.create("viewer", { width: 720, height: 540, background: "white" });
+      viewer.addModel(cif, "cif");
+      viewer.setStyle({ sphere: { scale: 0.3 }, stick: { radius: 0.12 } });
+      viewer.addUnitCell();
+      viewer.zoomTo();
+    </script>
+  </body>
+</html>

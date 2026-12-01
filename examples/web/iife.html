@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>iRASPA-WebGPU (IIFE)</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f6f6f6; }
+      #viewer { width: 720px; height: 540px; background: #fff; border: 1px solid #ccc; position: relative; }
+    </style>
+  </head>
+  <body>
+    <h1>iRASPA-WebGPU (WebGPU)</h1>
+    <p>Collage + XYZ trajectory smoke test. Requires WebGPU.</p>
+    <div id="viewer"></div>
+    <script src="./iraspa-webgpu.js"></script>
+    <script>
+      (async function () {
+        const [cif, traj] = await Promise.all([
+          fetch("../data/demo.cif").then((r) => r.text()),
+          fetch("../data/demo_traj.xyz").then((r) => r.text()),
+        ]);
+        const viewer = window.iRASPA.createViewer("viewer", {
+          width: 720,
+          height: 540,
+          background: "white",
+        });
+        await viewer.ready();
+        viewer.addModel(cif, "cif", "MOF");
+        viewer.addTrajectory(traj, "xyz", "Water MD");
+        viewer.arrangeCollage(4);
+        viewer.setMovieLabels(true);
+        viewer.setStyle({ sphere: { scale: 0.3 }, stick: { radius: 0.12 } });
+        viewer.addUnitCell();
+        viewer.setCellAxes(true);
+        viewer.setAmbientOcclusion(true, "medium");
+        viewer.setPlaybackControls(true);
+        viewer.setFPS(10);
+        viewer.zoomTo();
+      })().catch((err) => {
+        document.getElementById("viewer").innerHTML =
+          "<pre style='color:#a00;padding:12px'>" + err + "</pre>";
+      });
+    </script>
+  </body>
+</html>

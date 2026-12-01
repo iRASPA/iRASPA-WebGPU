@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Isosurface — demo.cube</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f0f0f0; }
+      #viewer { width: 900px; height: 700px; background: #fff; border: 1px solid #ccc; position: relative; }
+      p { max-width: 900px; color: #333; }
+      .row { display: flex; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
+      button { padding: 4px 10px; font: 12px system-ui; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <h1>Volume isosurface (CUBE)</h1>
+    <p>
+      Gaussian CUBE → CPU marching cubes → WebGPU mesh.
+      Opaque by default; use the buttons for transparent dual-cull shading (iRASPA-style).
+    </p>
+    <div class="row">
+      <button id="opaque">Opaque</button>
+      <button id="transparent">Transparent (0.4)</button>
+      <button id="level-low">Isolevel low</button>
+      <button id="level-high">Isolevel high</button>
+    </div>
+    <div id="viewer"></div>
+    <script src="./iraspa-webgpu.js?v=33"></script>
+    <script>
+      (async function () {
+        const cube = await fetch("../data/demo.cube").then((r) => r.text());
+        const api = window.iRASPA;
+        if (!api || !api.createViewer) {
+          throw new Error("iRASPA IIFE failed to load (window.iRASPA missing)");
+        }
+        const viewer = api.createViewer("viewer", {
+          width: 900,
+          height: 700,
+          background: "white",
+        });
+        await viewer.ready();
+        viewer.addModel(cube, "cube", "demo");
+        viewer.setStyle({ sphere: { scale: 0.35 }, stick: false });
+        viewer.addUnitCell();
+        viewer.setIsosurface({ opacity: 1, color: "#88ccee" });
+        viewer.setToolbar(true);
+        viewer.zoomTo();
+
+        document.getElementById("opaque").onclick = () =>
+          viewer.setIsosurface({ opacity: 1 });
+        document.getElementById("transparent").onclick = () =>
+          viewer.setIsosurface({ opacity: 0.4 });
+        document.getElementById("level-low").onclick = () =>
+          viewer.setIsosurface({ isolevel: 0.15 });
+        document.getElementById("level-high").onclick = () =>
+          viewer.setIsosurface({ isolevel: 0.55 });
+      })().catch((err) => {
+        document.getElementById("viewer").innerHTML =
+          "<pre style='color:#a00;padding:12px'>" + err + "</pre>";
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

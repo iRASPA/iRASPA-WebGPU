@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>IRMOF-1 — transparent isosurface</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f0f0f0; }
+      #viewer { width: 960px; height: 720px; background: #fff; border: 1px solid #ccc; position: relative; }
+      p { max-width: 960px; color: #333; }
+    </style>
+  </head>
+  <body>
+    <h1>IRMOF-1 — half-transparent isosurface</h1>
+    <p>
+      CIF framework + synthetic atom-centered density (demo volume).
+      Isosurface opacity <strong>0.5</strong> (dual-cull transparent).
+    </p>
+    <div id="viewer"></div>
+    <script src="./iraspa-webgpu.js?v=37"></script>
+    <script>
+      (async function () {
+        const cif = await fetch("../data/IRMOF-1.cif").then((r) => r.text());
+        const api = window.iRASPA;
+        if (!api || !api.createViewer) {
+          throw new Error("iRASPA IIFE failed to load");
+        }
+        const viewer = api.createViewer("viewer", {
+          width: 960,
+          height: 720,
+          background: "white",
+        });
+        window.__viewer = viewer;
+        await viewer.ready();
+        viewer.addModel(cif, "cif", "IRMOF-1");
+        const nAtoms = viewer.sceneList.allMovies()[0].currentFrame().atoms.length;
+        console.log("IRMOF-1 atoms", nAtoms);
+        viewer.setStyle({ sphere: { scale: 0.28 }, stick: { radius: 0.1 } });
+        // Coarser grid for interactive demos (CIF has many symmetry images)
+        viewer.setVolume({ resolution: 32, sigma: 1.6 });
+        const vol = viewer.sceneList.allMovies()[0].currentFrame().volume;
+        console.log("volume", vol && vol.dimensions, "avg", vol && vol.average);
+        viewer.setIsosurface({
+          isolevel: vol.average * 1.15,
+          opacity: 0.5,
+          color: "#5eb3e8",
+          colorBack: "#f0a060",
+        });
+        viewer.addUnitCell();
+        viewer.setToolbar(true);
+        viewer.zoomTo();
+        console.log("zoom done");
+      })().catch((err) => {
+        document.getElementById("viewer").innerHTML =
+          "<pre style='color:#a00;padding:12px'>" + err + "</pre>";
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

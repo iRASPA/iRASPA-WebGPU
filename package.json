@@ -1,0 +1,9 @@
+{
+  "name": "iraspa-webgpu-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "npm run build --prefix packages/iraspa-webgpu",
+    "dev": "npm run build --prefix packages/iraspa-webgpu && npx --prefix packages/iraspa-webgpu vite examples/web --open"
+  }
+}

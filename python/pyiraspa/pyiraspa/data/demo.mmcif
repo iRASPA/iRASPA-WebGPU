@@ -1,0 +1,23 @@
+data_IRMOF_mmcif
+#
+_cell.length_a                   12.832
+_cell.length_b                   12.832
+_cell.length_c                   12.832
+_cell.angle_alpha                90.00
+_cell.angle_beta                 90.00
+_cell.angle_gamma                90.00
+
+loop_
+_space_group_symop.operation_xyz
+x,y,z
+-x,-y,z
+
+loop_
+_atom_site.label
+_atom_site.type_symbol
+_atom_site.fract_x
+_atom_site.fract_y
+_atom_site.fract_z
+Zn1 Zn 0.2934 0.2066 0.2066
+O1  O  0.2500 0.2500 0.2500
+C1  C  0.2500 0.2500 0.1108

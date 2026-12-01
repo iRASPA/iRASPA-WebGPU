@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Cu-BTC — Fancy + AO</title>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f0f0f0; }
+      #viewer { width: 900px; height: 700px; background: #fff; border: 1px solid #ccc; position: relative; }
+      p { max-width: 900px; color: #333; }
+    </style>
+  </head>
+  <body>
+    <h1>Cu-BTC — Fancy style + ambient occlusion</h1>
+    <p>
+      iRASPA Fancy: VDW spheres, desaturated colors, soft ambient lighting, object-space AO.
+      First paint may pause briefly while AO bakes.
+    </p>
+    <div id="viewer"></div>
+    <script src="./iraspa-webgpu.js?v=33"></script>
+    <script>
+      (async function () {
+        const cif = await fetch("../data/Cu-BTC.cif").then((r) => r.text());
+        const api = window.iRASPA;
+        if (!api || !api.createViewer) {
+          throw new Error("iRASPA IIFE failed to load (window.iRASPA missing)");
+        }
+        const viewer = api.createViewer("viewer", {
+          width: 900,
+          height: 700,
+          background: "white",
+        });
+        await viewer.ready();
+        viewer.addModel(cif, "cif", "Cu-BTC");
+        viewer.setRepresentationStyle("fancy");
+        viewer.addUnitCell();
+        viewer.setToolbar(true);
+        viewer.zoomTo();
+      })().catch((err) => {
+        document.getElementById("viewer").innerHTML =
+          "<pre style='color:#a00;padding:12px'>" + err + "</pre>";
+      });
+    </script>
+  </body>
+</html>

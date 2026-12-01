@@ -1,0 +1,38 @@
+{
+  "name": "iraspa-webgpu",
+  "version": "0.1.0",
+  "description": "WebGPU crystallographic viewer inspired by iRASPA",
+  "type": "module",
+  "main": "./dist/iraspa-webgpu.iife.js",
+  "module": "./dist/iraspa-webgpu.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/iraspa-webgpu.js",
+      "default": "./dist/iraspa-webgpu.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node scripts/copy-to-python.mjs",
+    "preview": "vite preview",
+    "test:parsers": "node ../../scripts/test-parsers.mjs"
+  },
+  "license": "MIT",
+  "author": "David Dubbeldam",
+  "contributors": [
+    "Jocelyne Vreede",
+    "Sofia Calero",
+    "Thijs J.H. Vlugt"
+  ],
+  "devDependencies": {
+    "@webgpu/types": "^0.1.60",
+    "typescript": "~5.7.2",
+    "vite": "^6.0.0",
+    "vite-plugin-dts": "^4.3.0"
+  }
+}
