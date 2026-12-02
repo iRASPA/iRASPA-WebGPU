@@ -55,9 +55,12 @@ struct AtomInstance {
 struct VSOut {
   @builtin(position) position : vec4f,
   @location(0) color : vec3f,
-  @location(1) texcoord : vec2f,
+  // Sample interpolation: with multisampling the sphere is then evaluated
+  // (silhouette, depth) for every sample, which is what smooths its edges
+  // and its intersections. Without multisampling it changes nothing.
+  @location(1) @interpolate(perspective, sample) texcoord : vec2f,
   @location(2) eyeCenter : vec3f,
-  @location(3) fragPos : vec3f,
+  @location(3) @interpolate(perspective, sample) fragPos : vec3f,
   @location(4) @interpolate(flat) radius : f32,
   @location(5) @interpolate(flat) k1 : f32,
   @location(6) @interpolate(flat) k2 : f32,
@@ -198,7 +201,10 @@ fn fs_main(in : VSOut) -> FSOut {
   }
   ao = select(1.0, ao, in.useAO >= 0.5);
 
-  let lambert = ambient + in.color * diff * frame.lightDir.w;
+  // Unit cell: a guide without a material of its own. As in iRASPA
+  // (GUIDE_GEOMETRY_AMBIENT), a fixed 0.2 ambient plus full diffuse, whatever
+  // the atoms' style asks for, so it does not wash out in the fancy style.
+  let lambert = in.color * (0.2 + diff);
   var shaded = select(lambert, ao * lit, in.useAO >= 0.5);
 
   if (in.useAO >= 0.5 && aoParams.atomHDR != 0u) {
@@ -287,8 +293,9 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   let spec = pow(max(dot(R, V), 0.0), 4.0);
   let ambient = frame.ambient.xyz * in.color;
   let lit = ambient + in.color * diff * frame.lightDir.w + vec3f(1.0) * spec * frame.cameraPos.w;
-  // Unit-cell cylinders: iRASPA Lambert (no HDR)
-  let lambert = ambient + max(dot(N, L), 0.0) * in.color * frame.lightDir.w;
+  // Unit-cell cylinders: iRASPA guide lighting (GUIDE_GEOMETRY_AMBIENT 0.2
+  // plus full diffuse, no HDR), independent of the atoms' lighting.
+  let lambert = in.color * (0.2 + diff);
   var shaded = select(lambert, lit, in.useAO >= 0.5);
   // iRASPA OpenGLInternalBondShader: HDR tone map
   if (in.useAO >= 0.5 && frame.bondHDR.x > 0.5) {

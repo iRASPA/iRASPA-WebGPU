@@ -83,12 +83,22 @@ export class SceneList {
    * Selected render set: scenes × current frames
    * (iRASPA-QT vector&lt;vector&lt;RKRenderObject&gt;&gt;).
    */
-  selectedRenderStructures(): { movie: Movie; structure: Structure }[][] {
+  selectedRenderStructures(
+    frameIndex?: number,
+  ): { movie: Movie; structure: Structure }[][] {
     return this.scenes.map((scene) => {
       const row: { movie: Movie; structure: Structure }[] = [];
       for (const movie of scene.movies) {
         if (!movie.visible) continue;
-        const structure = movie.currentFrame();
+        // frameIndex: what the render set would be at that frame (wraps per
+        // movie, like setSelectedFrameIndex) without selecting it.
+        const n = movie.frames.length;
+        const structure =
+          frameIndex === undefined
+            ? movie.currentFrame()
+            : n > 0
+              ? movie.frames[((frameIndex % n) + n) % n]
+              : null;
         if (structure) row.push({ movie, structure });
       }
       return row;

@@ -4,14 +4,43 @@ import { GpuIsosurfaceBaker } from "../geometry/histopyramid-mc";
 import {
   AmbientOcclusionBaker,
   type AOQuality,
+  type AOAtlasData,
+  type AOBakeAtoms,
   type AOResources,
+  aoAtlasBytes,
 } from "./ambient-occlusion";
 import { ISO_SHADER_WGSL } from "./iso-shaders";
 import { ATOM_SHADER_WGSL, BOND_SHADER_WGSL } from "./shaders";
 
 const FRAME_SIZE = 256; // bytes: mvp+view+lights+bondHDR+projection
 const AO_PARAMS_SIZE = 256;
+/** Sides of the bond cylinder mesh. */
+const BOND_CYLINDER_SLICES = 32;
+/**
+ * Radius factor for a sphere that joins cylinders of the same nominal radius
+ * (licorice atoms, unit-cell corners). The cylinder is a polygon inscribed in
+ * that radius, so an exact sphere would stick out through its flat sides and
+ * show as a bead; scaled by this factor it just touches them from inside.
+ */
+export const JOINT_SPHERE_SCALE = Math.cos(Math.PI / BOND_CYLINDER_SLICES);
+/** Default GPU memory budget for cached per-frame AO atlases. */
+const AO_CACHE_BUDGET_BYTES = 256 * 1024 * 1024;
+/** Default main-memory budget for the atlases that left the GPU cache. */
+const AO_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
 const ISO_UNIFORM_SIZE = 256;
+/**
+ * Sample counts a WebGPU render pipeline can have: the specification allows
+ * 1 (off) and 4 only, whatever the hardware could do.
+ */
+const SAMPLE_COUNTS = [1, 4] as const;
+
+interface PipelineSet {
+  atom: GPURenderPipeline;
+  bond: GPURenderPipeline;
+  isoOpaque: GPURenderPipeline;
+  isoTransparentFront: GPURenderPipeline;
+  isoTransparentBack: GPURenderPipeline;
+}
 const ATOM_STRIDE = 48; // 3 * vec4f
 const BOND_STRIDE = 80; // 5 * vec4f
 const ISO_INSTANCE_STRIDE = 16; // vec4f
@@ -108,11 +137,14 @@ export class WebGPURenderer {
   private bondStorage!: GPUBuffer;
   private atomBindGroup!: GPUBindGroup;
   private bondBindGroup!: GPUBindGroup;
-  private atomPipeline!: GPURenderPipeline;
-  private bondPipeline!: GPURenderPipeline;
-  private isoOpaquePipeline!: GPURenderPipeline;
-  private isoTransparentFrontPipeline!: GPURenderPipeline;
-  private isoTransparentBackPipeline!: GPURenderPipeline;
+  /** The pipelines for each sample count (a pipeline is tied to one). */
+  private pipelines = new Map<number, PipelineSet>();
+  /** Samples per pixel: 1 = no multisampling. */
+  private sampleCount = 1;
+  /** Multisampled colour target, resolved into the canvas (null when off). */
+  private msaaTexture: GPUTexture | null = null;
+  /** Sample count the depth and colour targets were created with. */
+  private targetSampleCount = 0;
   private isoBindGroupLayout!: GPUBindGroupLayout;
   private cylinder!: MeshGPU;
   /** Unit quad [-1,1]² for impostor spheres (iRASPA). */
@@ -140,14 +172,218 @@ export class WebGPURenderer {
   private aoResources: AOResources | null = null;
   private isoBaker: GpuIsosurfaceBaker | null = null;
   private aoEnabled = false;
-  private aoSuppressed = false;
   private aoQuality: AOQuality = "medium";
   private lastAtoms: AtomInstanceCPU[] = [];
   private aoDirty = true;
+  /**
+   * AO atlases are cached in two tiers, both keyed by frame and both in
+   * least → most recently used order:
+   * - aoCache: textures on the GPU, the frames around the one on screen.
+   *   Showing one of them only binds another texture.
+   * - aoMemory: copies in main memory of frames that left the GPU cache.
+   *   Showing one of them uploads it, which is much cheaper than baking.
+   */
+  private aoCache = new Map<number, AOResources>();
+  private aoMemory = new Map<number, AOAtlasData>();
+  /** Atlases being copied to main memory; their textures are still alive. */
+  private aoReading = new Map<number, AOResources>();
+  /** Raised on every invalidation, so that a copy that finishes late is dropped. */
+  private aoGeneration = 0;
+  /** Max frames on the GPU; null = derive from AO_CACHE_BUDGET_BYTES. */
+  private aoCacheLimit: number | null = null;
+  /** Max frames in main memory; null = derive from AO_MEMORY_BUDGET_BYTES. */
+  private aoMemoryLimit: number | null = null;
+  private aoFrameKey = 0;
 
-  /** Mark AO atlas for rebake (call after structure/style changes; not every frame). */
+  /**
+   * Drop every baked AO atlas. Call when anything other than the frame index
+   * changes the atoms (structure, style, replicas, visibility, quality).
+   */
   invalidateAmbientOcclusion(): void {
     this.aoDirty = true;
+    this.aoGeneration++;
+    this.aoMemory.clear();
+    // A texture can be in both maps (taken back while it was being copied).
+    const textures = new Set<GPUTexture>();
+    for (const res of this.aoCache.values()) textures.add(res.texture);
+    for (const res of this.aoReading.values()) textures.add(res.texture);
+    this.aoCache.clear();
+    this.aoReading.clear();
+    if (textures.size === 0) return;
+    for (const texture of textures) texture.destroy();
+    // An atlas implies init() has run, so the pipelines exist.
+    this.aoResources = this.aoBaker!.disabledResources();
+    this.writeAOParams();
+    this.rebuildBindGroups();
+  }
+
+  /** Select which cached atlas belongs to the atoms being drawn (the movie frame index). */
+  setAmbientOcclusionFrame(key: number): void {
+    if (key === this.aoFrameKey) return;
+    this.aoFrameKey = key;
+    this.aoDirty = true;
+  }
+
+  /**
+   * Limit the AO cache to a number of frames on the GPU and, optionally, in
+   * main memory; null = automatic (memory budget), undefined = unchanged.
+   */
+  setAmbientOcclusionCacheSize(frames: number | null, memoryFrames?: number | null): void {
+    this.aoCacheLimit = frames == null ? null : Math.max(1, Math.floor(frames));
+    if (memoryFrames !== undefined) {
+      this.aoMemoryLimit = memoryFrames == null ? null : Math.max(0, Math.floor(memoryFrames));
+    }
+    this.evictAmbientOcclusion(this.ambientOcclusionCacheCapacity(), this.aoResources);
+    this.trimAmbientOcclusionMemory();
+  }
+
+  /** How many frames the GPU tier of the AO cache holds for the current atom count. */
+  ambientOcclusionCacheCapacity(): number {
+    if (this.aoCacheLimit != null) return this.aoCacheLimit;
+    return Math.max(
+      1,
+      Math.floor(AO_CACHE_BUDGET_BYTES / aoAtlasBytes(this.lastAtoms.length)),
+    );
+  }
+
+  /** How many frames the main-memory tier of the AO cache holds. */
+  ambientOcclusionMemoryCapacity(): number {
+    if (this.aoMemoryLimit != null) return this.aoMemoryLimit;
+    return Math.floor(AO_MEMORY_BUDGET_BYTES / aoAtlasBytes(this.lastAtoms.length));
+  }
+
+  /** Where the atlas of a frame is: on the GPU, in main memory, or nowhere (null). */
+  ambientOcclusionFrameTier(key: number): "gpu" | "memory" | null {
+    if (this.aoCache.has(key)) return "gpu";
+    if (this.aoMemory.has(key) || this.aoReading.has(key)) return "memory";
+    return null;
+  }
+
+  /** True if the frame is on the GPU; also marks it as recently used. */
+  touchAmbientOcclusionFrame(key: number): boolean {
+    const res = this.aoCache.get(key);
+    if (!res) return false;
+    this.aoCache.delete(key);
+    this.aoCache.set(key, res);
+    return true;
+  }
+
+  /**
+   * Get a frame that is not on screen ready on the GPU: from main memory if
+   * it is there, otherwise by baking it. The least recently used frames move
+   * to main memory to make room. Returns false if the frame is not there.
+   */
+  prebakeAmbientOcclusion(key: number, atoms: () => AOBakeAtoms[]): boolean {
+    if (!this.ready || !this.aoBaker || !this.aoEnabled) return false;
+    if (this.touchAmbientOcclusionFrame(key)) return true;
+    return this.loadIntoCache(key, atoms, this.aoResources).enabled;
+  }
+
+  /**
+   * Bake a frame that is not on screen straight into main memory, leaving the
+   * GPU tier as it is (for frames beyond what the GPU tier holds). Returns
+   * false if nothing was baked.
+   */
+  prebakeAmbientOcclusionToMemory(key: number, atoms: () => AOBakeAtoms[]): boolean {
+    if (!this.ready || !this.aoBaker || !this.aoEnabled) return false;
+    if (this.ambientOcclusionFrameTier(key) !== null) return false;
+    if (this.ambientOcclusionMemoryCapacity() < 1) return false;
+    const res = this.bake(atoms());
+    if (!res.enabled) return false;
+    this.moveToMemory(key, res);
+    return true;
+  }
+
+  /** Resolves once the GPU has finished the work submitted so far. */
+  gpuIdle(): Promise<void> {
+    return this.device.queue.onSubmittedWorkDone();
+  }
+
+  /**
+   * Take least recently used atlases off the GPU until at most `keep` remain.
+   * They are kept in main memory.
+   */
+  private evictAmbientOcclusion(keep: number, protect: AOResources | null): void {
+    for (const [key, res] of this.aoCache) {
+      if (this.aoCache.size <= keep) break;
+      if (res === protect) continue;
+      this.aoCache.delete(key);
+      this.moveToMemory(key, res);
+    }
+  }
+
+  /** Free the texture of an atlas that is no longer in the GPU tier, keeping a copy in main memory. */
+  private moveToMemory(key: number, res: AOResources): void {
+    const capacity = this.ambientOcclusionMemoryCapacity();
+    if (capacity < 1 || this.aoMemory.has(key)) {
+      res.texture.destroy();
+      return;
+    }
+    if (this.aoReading.has(key)) return; // being copied already, by an earlier eviction
+    const generation = this.aoGeneration;
+    this.aoReading.set(key, res);
+    void this.aoBaker!
+      .read(res)
+      .then((atlas) => {
+        if (generation !== this.aoGeneration) return; // invalidated: the texture is gone
+        this.aoReading.delete(key);
+        this.aoMemory.set(key, atlas);
+        this.trimAmbientOcclusionMemory();
+        // Unless the frame was needed again meanwhile and taken back.
+        if (this.aoCache.get(key) !== res) res.texture.destroy();
+      })
+      .catch((err) => {
+        if (generation !== this.aoGeneration) return;
+        console.warn("AO atlas could not be kept in main memory", err);
+        this.aoReading.delete(key);
+        if (this.aoCache.get(key) !== res) res.texture.destroy();
+      });
+  }
+
+  private trimAmbientOcclusionMemory(): void {
+    const capacity = this.ambientOcclusionMemoryCapacity();
+    for (const key of this.aoMemory.keys()) {
+      if (this.aoMemory.size <= capacity) break;
+      this.aoMemory.delete(key);
+    }
+  }
+
+  private bake(atoms: AOBakeAtoms[]): AOResources {
+    try {
+      return this.aoBaker!.bake(atoms, this.aoQuality);
+    } catch (err) {
+      console.error("AO bake failed", err);
+      return this.aoBaker!.disabledResources();
+    }
+  }
+
+  /**
+   * Put the atlas of a frame that is not on the GPU there: the texture that
+   * is still being copied to main memory, the copy in main memory, or a new
+   * bake, in that order.
+   */
+  private loadIntoCache(
+    key: number,
+    atoms: () => AOBakeAtoms[],
+    protect: AOResources | null,
+  ): AOResources {
+    let res = this.aoReading.get(key);
+    if (!res) {
+      const atlas = this.aoMemory.get(key);
+      if (atlas) {
+        // Stays in main memory too: leaving the GPU again then costs nothing.
+        this.aoMemory.delete(key);
+        this.aoMemory.set(key, atlas);
+        res = this.aoBaker!.upload(atlas);
+      } else {
+        res = this.bake(atoms());
+      }
+    }
+    if (res.enabled) {
+      this.evictAmbientOcclusion(this.ambientOcclusionCacheCapacity() - 1, protect);
+      this.aoCache.set(key, res);
+    }
+    return res;
   }
 
   /** iRASPA-QT OpenCL histo-pyramid MC on WebGPU (null if init failed). */
@@ -192,7 +428,7 @@ export class WebGPURenderer {
     this.atomStorage = this.createStorage(this.atomCapacity * ATOM_STRIDE);
     this.bondStorage = this.createStorage(this.bondCapacity * BOND_STRIDE);
 
-    this.cylinder = createMeshBuffers(this.device, createCappedCylinderMesh(1, 32));
+    this.cylinder = createMeshBuffers(this.device, createCappedCylinderMesh(1, BOND_CYLINDER_SLICES));
 
     // Unit quad for impostor spheres (two triangles), matching AO / iRASPA QuadGeometry
     const quadData = new Float32Array([
@@ -291,6 +527,8 @@ export class WebGPURenderer {
     const isoLayout = this.device.createPipelineLayout({
       bindGroupLayouts: [this.isoBindGroupLayout],
     });
+    const buildPipelines = (sampleCount: number): PipelineSet => {
+    const multisample: GPUMultisampleState = { count: sampleCount };
     const makeIsoPipeline = (
       label: string,
       cullMode: GPUCullMode,
@@ -339,24 +577,25 @@ export class WebGPURenderer {
           depthWriteEnabled: depthWrite,
           depthCompare: "less",
         },
+        multisample,
       });
 
-    this.isoOpaquePipeline = makeIsoPipeline("iso-opaque", "none", true, false);
+    const isoOpaque = makeIsoPipeline("iso-opaque", "none", true, false);
     // QT transparent: cull FRONT then BACK (back faces first)
-    this.isoTransparentFrontPipeline = makeIsoPipeline(
+    const isoTransparentFront = makeIsoPipeline(
       "iso-transparent-cull-front",
       "front",
       false,
       true,
     );
-    this.isoTransparentBackPipeline = makeIsoPipeline(
+    const isoTransparentBack = makeIsoPipeline(
       "iso-transparent-cull-back",
       "back",
       false,
       true,
     );
 
-    this.atomPipeline = this.device.createRenderPipeline({
+    const atom = this.device.createRenderPipeline({
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [atomBgl] }),
       vertex: {
         module: atomModule,
@@ -381,9 +620,10 @@ export class WebGPURenderer {
         depthWriteEnabled: true,
         depthCompare: "less",
       },
+      multisample,
     });
 
-    this.bondPipeline = this.device.createRenderPipeline({
+    const bond = this.device.createRenderPipeline({
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [bondBgl] }),
       vertex: {
         module: bondModule,
@@ -409,12 +649,45 @@ export class WebGPURenderer {
         depthWriteEnabled: true,
         depthCompare: "less",
       },
+      multisample,
     });
+
+    return { atom, bond, isoOpaque, isoTransparentFront, isoTransparentBack };
+    };
+    for (const count of SAMPLE_COUNTS) this.pipelines.set(count, buildPipelines(count));
 
     this.writeAOParams();
     this.rebuildBindGroups();
     this.resize();
     this.ready = true;
+  }
+
+  private get pipelineSet(): PipelineSet {
+    return this.pipelines.get(this.sampleCount)!;
+  }
+
+  /** Highest sample count for multisampling. */
+  maxSampleCount(): number {
+    return SAMPLE_COUNTS[SAMPLE_COUNTS.length - 1];
+  }
+
+  /**
+   * Samples per pixel (1 = off). A count WebGPU does not have is replaced by
+   * the highest one below it, or by the lowest multisampled one. Returns the
+   * count in use.
+   */
+  setSampleCount(requested: number): number {
+    let count = 1;
+    if (requested > 1) {
+      const multi = SAMPLE_COUNTS.filter((c) => c > 1);
+      count = multi.filter((c) => c <= requested).pop() ?? multi[0];
+    }
+    this.sampleCount = count; // the render targets follow at the next resize()
+    return count;
+  }
+
+  getSampleCount(): number {
+    return this.sampleCount;
   }
 
   private createStorage(size: number): GPUBuffer {
@@ -430,7 +703,7 @@ export class WebGPURenderer {
     const u32 = new Uint32Array(data);
     const f32 = new Float32Array(data);
     const res = this.aoResources;
-    u32[0] = this.aoEnabled && !this.aoSuppressed && res.enabled ? 1 : 0;
+    u32[0] = this.aoEnabled && res.enabled ? 1 : 0;
     u32[1] = res.patchNumber;
     f32[2] = res.patchSize;
     f32[3] = 1 / Math.max(1, res.textureSize);
@@ -445,7 +718,7 @@ export class WebGPURenderer {
   private rebuildBindGroups(): void {
     const res = this.aoResources!;
     this.atomBindGroup = this.device.createBindGroup({
-      layout: this.atomPipeline.getBindGroupLayout(0),
+      layout: this.pipelineSet.atom.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.frameBuffer } },
         { binding: 1, resource: { buffer: this.atomStorage } },
@@ -455,7 +728,7 @@ export class WebGPURenderer {
       ],
     });
     this.bondBindGroup = this.device.createBindGroup({
-      layout: this.bondPipeline.getBindGroupLayout(0),
+      layout: this.pipelineSet.bond.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.frameBuffer } },
         { binding: 1, resource: { buffer: this.bondStorage } },
@@ -508,65 +781,75 @@ export class WebGPURenderer {
   setAmbientOcclusion(on: boolean, quality?: AOQuality): void {
     this.aoEnabled = on;
     if (quality) this.aoQuality = quality;
+    // Atlases depend on the quality, and are not kept while AO is off.
+    this.invalidateAmbientOcclusion();
     this.aoDirty = on;
-    if (!on) {
-      this.releaseAOTexture();
+    if (!on && this.ready) {
       this.aoResources = this.aoBaker!.disabledResources();
       this.writeAOParams();
       this.rebuildBindGroups();
     }
   }
 
-  /** Temporarily hide AO (e.g. during trajectory playback). */
-  setAmbientOcclusionSuppressed(on: boolean): void {
-    this.aoSuppressed = on;
-    this.writeAOParams();
-  }
-
   setAmbientOcclusionQuality(quality: AOQuality): void {
     this.aoQuality = quality;
-    this.aoDirty = true;
+    this.invalidateAmbientOcclusion();
   }
 
-  /** Rebake AO atlas when atoms changed (object-space — independent of camera). */
+  /**
+   * Bind the AO atlas of the current frame: from the GPU cache, else uploaded
+   * from main memory, else baked now (object-space — independent of camera).
+   */
   bakeAmbientOcclusion(): void {
     if (!this.ready || !this.aoBaker || !this.aoEnabled) return;
-    this.releaseAOTexture();
-    try {
-      this.aoResources = this.aoBaker.bake(
-        this.lastAtoms.map((a) => ({ position: a.position, radius: a.radius })),
-        this.aoQuality,
+    if (this.touchAmbientOcclusionFrame(this.aoFrameKey)) {
+      this.aoResources = this.aoCache.get(this.aoFrameKey)!;
+    } else {
+      // The atlas on screen is replaced below, so it may be evicted here.
+      this.aoResources = this.loadIntoCache(
+        this.aoFrameKey,
+        () => this.lastAtoms.map((a) => ({ position: a.position, radius: a.radius })),
+        null,
       );
-    } catch (err) {
-      console.error("AO bake failed", err);
-      this.aoResources = this.aoBaker.disabledResources();
     }
     this.writeAOParams();
     this.rebuildBindGroups();
     this.aoDirty = false;
   }
 
-  private releaseAOTexture(): void {
-    if (this.aoResources?.enabled) {
-      this.aoResources.texture.destroy();
-    }
-  }
-
   resize(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
     const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
-    if (this.canvas.width === w && this.canvas.height === h && this.depthTexture) {
+    if (
+      this.canvas.width === w &&
+      this.canvas.height === h &&
+      this.depthTexture &&
+      this.targetSampleCount === this.sampleCount
+    ) {
       return;
     }
-    this.canvas.width = w;
-    this.canvas.height = h;
+    // Assigning the size clears the canvas, so only when it changes.
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
     this.depthTexture?.destroy();
     this.depthTexture = this.device.createTexture({
       size: [w, h],
       format: "depth24plus",
+      sampleCount: this.sampleCount,
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
+    this.msaaTexture?.destroy();
+    this.msaaTexture =
+      this.sampleCount > 1
+        ? this.device.createTexture({
+            size: [w, h],
+            format: this.format,
+            sampleCount: this.sampleCount,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          })
+        : null;
+    this.targetSampleCount = this.sampleCount;
   }
 
   setAtoms(atoms: AtomInstanceCPU[]): void {
@@ -778,10 +1061,14 @@ export class WebGPURenderer {
     this.device.queue.writeBuffer(this.frameBuffer, 0, frame);
 
     const encoder = this.device.createCommandEncoder();
+    const canvasView = this.context.getCurrentTexture().createView();
+    const pipelines = this.pipelineSet;
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: this.context.getCurrentTexture().createView(),
+          // Multisampled: draw into the sample buffer and resolve to the canvas.
+          view: this.msaaTexture ? this.msaaTexture.createView() : canvasView,
+          resolveTarget: this.msaaTexture ? canvasView : undefined,
           clearValue: {
             r: this.background[0],
             g: this.background[1],
@@ -789,7 +1076,7 @@ export class WebGPURenderer {
             a: this.background[3],
           },
           loadOp: "clear",
-          storeOp: "store",
+          storeOp: this.msaaTexture ? "discard" : "store",
         },
       ],
       depthStencilAttachment: {
@@ -801,14 +1088,14 @@ export class WebGPURenderer {
     });
 
     if (this.atomCount > 0) {
-      pass.setPipeline(this.atomPipeline);
+      pass.setPipeline(pipelines.atom);
       pass.setBindGroup(0, this.atomBindGroup);
       pass.setVertexBuffer(0, this.impostorQuad);
       pass.draw(6, this.atomCount);
     }
 
     if (this.bondCount > 0) {
-      pass.setPipeline(this.bondPipeline);
+      pass.setPipeline(pipelines.bond);
       pass.setBindGroup(0, this.bondBindGroup);
       pass.setVertexBuffer(0, this.cylinder.vertexBuffer);
       pass.setIndexBuffer(this.cylinder.indexBuffer, "uint16");
@@ -819,7 +1106,7 @@ export class WebGPURenderer {
     const transparentIso = this.isoSurfaces.filter((s) => s.opacity <= 0.99999);
 
     for (const s of opaqueIso) {
-      pass.setPipeline(this.isoOpaquePipeline);
+      pass.setPipeline(pipelines.isoOpaque);
       pass.setBindGroup(0, s.bindGroup);
       pass.setVertexBuffer(0, s.vertexBuffer);
       pass.draw(s.vertexCount, s.instanceCount);
@@ -827,11 +1114,11 @@ export class WebGPURenderer {
 
     for (const s of transparentIso) {
       // QT: cull FRONT (draw back faces) then cull BACK (draw front faces)
-      pass.setPipeline(this.isoTransparentFrontPipeline);
+      pass.setPipeline(pipelines.isoTransparentFront);
       pass.setBindGroup(0, s.bindGroup);
       pass.setVertexBuffer(0, s.vertexBuffer);
       pass.draw(s.vertexCount, s.instanceCount);
-      pass.setPipeline(this.isoTransparentBackPipeline);
+      pass.setPipeline(pipelines.isoTransparentBack);
       pass.setBindGroup(0, s.bindGroup);
       pass.setVertexBuffer(0, s.vertexBuffer);
       pass.draw(s.vertexCount, s.instanceCount);
@@ -842,4 +1129,4 @@ export class WebGPURenderer {
   }
 }
 
-export type { AOQuality };
+export type { AOBakeAtoms, AOQuality };

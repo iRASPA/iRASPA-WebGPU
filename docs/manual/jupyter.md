@@ -48,6 +48,7 @@ v.setAxes(True)          # global XYZ widget (off by default)
 v.setCellAxes(True)      # RGB a/b/c at cell origin
 v.setAmbientOcclusion(True, "medium")
 v.setHDR(True)           # or exposure via options
+v.setMultisampling()     # anti-aliasing with the highest sample count; setMultisampling(4), off by default
 v.setOrthographic(False)
 v.setHideHydrogens(False)
 ```

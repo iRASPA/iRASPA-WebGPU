@@ -15,6 +15,7 @@ viewer.setAxes(true);
 viewer.setCellAxes(true);
 viewer.setAmbientOcclusion(true, "medium");
 viewer.setHDR(true, { exposure: 1.5 });
+viewer.setMultisampling(); // anti-aliasing with the highest sample count (off by default)
 viewer.setToolbar(true);
 viewer.zoomTo();
 ```

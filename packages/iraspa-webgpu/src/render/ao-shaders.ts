@@ -198,3 +198,23 @@ fn fs_main(in : VSOut) -> @location(0) vec4f {
   return vec4f(ao, ao, ao, 1.0);
 }
 `;
+
+/**
+ * Copies the accumulated occlusion (float) into the 8-bit atlas that is kept.
+ * The atom shader clamps what it samples to [0,1], so storing it clamped as
+ * r8unorm shows the same picture at half the memory of r16float.
+ */
+export const AO_STORE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var accumulated : texture_2d<f32>;
+
+@vertex
+fn vs_main(@location(0) quad : vec2f) -> @builtin(position) vec4f {
+  return vec4f(quad, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) position : vec4f) -> @location(0) vec4f {
+  let value = textureLoad(accumulated, vec2i(position.xy), 0).r;
+  return vec4f(clamp(value, 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+`;

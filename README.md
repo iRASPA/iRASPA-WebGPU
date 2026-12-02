@@ -180,6 +180,7 @@ viewer.setAxes(true);
 viewer.setCellAxes(true);  // RGB a/b/c at cell origin
 viewer.setAmbientOcclusion(true, "medium"); // iRASPA object-space AO
 viewer.setHDR(true, { exposure: 1.5 }); // iRASPA tone map (off in Fancy)
+viewer.setMultisampling(); // anti-aliasing: highest sample count, or setMultisampling(4); off by default
 viewer.setIsosurface({ opacity: 0.4, color: "#88ccee" }); // CUBE/CHGCAR mesh
 viewer.setToolbar(true);   // Measure / AO / PNG / XYZ / CIF
 viewer.zoomTo();
@@ -188,11 +189,11 @@ const cif = viewer.toCIF(0);
 const png = await viewer.pngURI();
 ```
 
-Styles: `sphere` + `stick` (balls-and-sticks), `vdw` (spacefill), `licorice`.
+`setStyle` is py3Dmol-style, only the representations that are named are drawn: `{stick: {}}` gives sticks with atoms and bonds the same radius (licorice, default 0.25 Å), `{sphere: {}}` van der Waals spheres without bonds, and both together balls-and-sticks (`sphere.scale` multiplies the van der Waals radius). `setRepresentationStyle` applies the iRASPA presets: `default` (covalent radius × 0.7, bonds 0.15 Å), `fancy` (van der Waals + AO), `licorice` (0.25 Å).
 
 Formats: `cif` / `mmcif`, `xyz`, `pdb`, `poscar` / `contcar` / `vasp`, **`cube`**, **`chgcar`** (also `locpot` / `elfcar`).
 
-Ambient occlusion matches iRASPA-QT: multi-direction orthographic shadow maps are baked into a per-atom octahedral atlas (`low` / `medium` / `high`). Toggle via toolbar **AO** or `setAmbientOcclusion`. AO is suppressed during trajectory playback and rebaked on stop.
+Ambient occlusion matches iRASPA-QT: multi-direction orthographic shadow maps are baked into a per-atom octahedral atlas (`low` / `medium` / `high`). Toggle via toolbar **AO** or `setAmbientOcclusion`. For a trajectory every frame gets its own atlas: frames are baked in the background after loading and kept as 8-bit textures, so playback and scrubbing reuse them. The cache has two tiers: by default as many frames stay on the GPU as fit in 256 MB (64 frames for 1024–65535 atoms, 256 for 256–1023), and the frames that no longer fit there are kept in main memory (up to 512 MB) and uploaded again when shown. Set the numbers with `setAmbientOcclusionCache(frames, memoryFrames)`. Frames outside both tiers are baked when shown.
 
 HDR matches iRASPA-QT: per-fragment `1 - exp2(-color * exposure)` after lighting/AO and before HSV. **Default** and **licorice** enable it at exposure `1.5`; **Fancy** turns it off.
 

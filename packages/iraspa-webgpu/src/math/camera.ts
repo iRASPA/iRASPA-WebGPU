@@ -60,8 +60,11 @@ export class Camera {
   private lastY = 0;
   private panning = false;
   fov = 45;
+  /** Clip planes used only while no scene bounds are known (see setSceneBounds). */
   near = 0.1;
   far = 5000;
+  private sceneCenter: Vec3 | null = null;
+  private sceneRadius = 0;
   orthographic = false;
 
   setViewport(width: number, height: number): void {
@@ -71,6 +74,31 @@ export class Camera {
 
   setOrthographic(on: boolean): void {
     this.orthographic = on;
+  }
+
+  /**
+   * Bounds of everything drawn. The clip planes are fitted around them each
+   * frame: a tight depth range is what lets the depth buffer separate
+   * surfaces that nearly coincide (a licorice atom inside its bonds).
+   */
+  setSceneBounds(box: BoundingBox): void {
+    if (!Number.isFinite(box.min[0])) {
+      this.sceneCenter = null;
+      return;
+    }
+    this.sceneCenter = boxCenter(box);
+    this.sceneRadius = boxRadius(box);
+  }
+
+  private clipPlanes(eye: Vec3): { near: number; far: number } {
+    if (!this.sceneCenter) return { near: this.near, far: this.far };
+    // Margin: the bounds use nominal atom radii, drawn spheres can be larger.
+    const reach = this.sceneRadius * 1.05 + 4;
+    const toCenter = distance(eye, this.sceneCenter);
+    const far = toCenter + reach;
+    // Inside the scene the near plane cannot follow the bounds.
+    const near = Math.max(toCenter - reach, far * 0.002);
+    return { near, far };
   }
 
   zoomTo(box: BoundingBox, fraction = 0.85): void {
@@ -118,11 +146,21 @@ export class Camera {
   endDrag(): void {
     if (!this.dragging) return;
     if (!this.panning) {
-      this.rotation = quatMultiply(this.trackRotation, this.rotation);
+      this.rotation = this.currentRotation();
       this.trackRotation = quatIdentity();
     }
     this.dragging = false;
     this.panning = false;
+  }
+
+  /**
+   * Camera orientation including the drag in progress. The trackball turns
+   * about the screen axes, so its rotation is applied in the camera's own
+   * frame (on the right); on the left it would turn about the world axes,
+   * which only agrees with the screen until the first rotation.
+   */
+  private currentRotation(): Quat {
+    return quatMultiply(this.rotation, this.trackRotation);
   }
 
   zoom(delta: number): void {
@@ -131,7 +169,7 @@ export class Camera {
   }
 
   viewProjectionMatrix(): { view: Mat4; projection: Mat4; mvp: Mat4 } {
-    const rot = quatMultiply(this.trackRotation, this.rotation);
+    const rot = this.currentRotation();
     const rotMat = mat4FromQuat(rot);
     const right: Vec3 = [rotMat[0], rotMat[1], rotMat[2]];
     const upV: Vec3 = [rotMat[4], rotMat[5], rotMat[6]];
@@ -143,20 +181,14 @@ export class Camera {
     const eye = add(target, scale(forward, this.distance));
     const view = mat4LookAt(eye, target, upV);
     const aspect = this.width / this.height;
+    const { near, far } = this.clipPlanes(eye);
     let projection: Mat4;
     if (this.orthographic) {
       const halfH = this.distance * Math.tan((this.fov * Math.PI) / 360);
       const halfW = halfH * aspect;
-      projection = mat4Orthographic(
-        -halfW,
-        halfW,
-        -halfH,
-        halfH,
-        this.near,
-        this.far,
-      );
+      projection = mat4Orthographic(-halfW, halfW, -halfH, halfH, near, far);
     } else {
-      projection = mat4Perspective(this.fov, aspect, this.near, this.far);
+      projection = mat4Perspective(this.fov, aspect, near, far);
     }
     const mvp = mat4Multiply(projection, view);
     return { view, projection, mvp };
@@ -164,7 +196,7 @@ export class Camera {
 
   /** 3x3 world rotation of camera basis (right, up, forward as columns). */
   rotationBasis(): { right: Vec3; up: Vec3; forward: Vec3 } {
-    const rot = quatMultiply(this.trackRotation, this.rotation);
+    const rot = this.currentRotation();
     const rotMat = mat4FromQuat(rot);
     return {
       right: [rotMat[0], rotMat[1], rotMat[2]],
@@ -175,7 +207,7 @@ export class Camera {
 
   /** Eye position in world space (for picking rays). */
   eyePosition(): Vec3 {
-    const rot = quatMultiply(this.trackRotation, this.rotation);
+    const rot = this.currentRotation();
     const rotMat = mat4FromQuat(rot);
     const right: Vec3 = [rotMat[0], rotMat[1], rotMat[2]];
     const upV: Vec3 = [rotMat[4], rotMat[5], rotMat[6]];

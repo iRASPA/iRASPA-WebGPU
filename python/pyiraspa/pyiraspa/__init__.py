@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import struct
 import uuid
@@ -83,10 +84,15 @@ def _library_html() -> str:
     """A script that defines ``window.iRASPA`` from the bundled library (stored gzip-compressed)."""
     if not _STATIC.is_file():
         return ""
-    payload = base64.b64encode(gzip.compress(_STATIC.read_bytes(), 9, mtime=0)).decode("ascii")
+    code = _STATIC.read_bytes()
+    payload = base64.b64encode(gzip.compress(code, 9, mtime=0)).decode("ascii")
+    # The page of a notebook outlives the kernel: without the build check it would keep the library it
+    # loaded first, also after pyiraspa has been upgraded and the kernel restarted.
+    build = hashlib.sha1(code).hexdigest()[:16]
     return f"""<script>
 (function() {{
-  if (window.iRASPA || window.__iraspaLoad) return;
+  if (window.__iraspaBuild === "{build}" && (window.iRASPA || window.__iraspaLoad)) return;
+  window.__iraspaBuild = "{build}";
   window.__iraspaLoad = (async function() {{
     var b = atob("{payload}");
     var u = new Uint8Array(b.length);
@@ -609,8 +615,29 @@ class view:
         )
         return self
 
-    def setStyle(self, style: Mapping[str, Any]) -> "view":
-        self._commands.append(f"viewer.setStyle({_js_literal(dict(style))});")
+    def setStyle(self, *args: Mapping[str, Any] | None) -> "view":
+        """py3Dmol-style: ``setStyle(style)`` or ``setStyle(selection, style)``.
+
+        Only the representations that are named are drawn:
+
+        - ``{"stick": {}}``: sticks, atoms and bonds the same radius (licorice);
+          ``radius`` in Å, default 0.25.
+        - ``{"sphere": {}}``: van der Waals spheres, no bonds; ``scale`` multiplies
+          the van der Waals radius (default 1), ``radius`` sets it in Å.
+        - ``{"sphere": {"scale": 0.3}, "stick": {"radius": 0.15}}``: balls-and-sticks.
+
+        The style applies to all atoms: the selection must be empty (``{}``). Use
+        :meth:`setAtomStyle` for the colour, radius and visibility of single atoms.
+        """
+        if len(args) == 1:
+            style = args[0]
+        elif len(args) == 2:
+            selection, style = args
+            if selection:
+                raise ValueError("setStyle: atom selections are not supported, use setAtomStyle")
+        else:
+            raise TypeError("setStyle takes a style, or a selection and a style")
+        self._commands.append(f"viewer.setStyle({_js_literal(dict(style or {}))});")
         return self
 
     def setRepresentationStyle(self, style: str = "fancy") -> "view":
@@ -719,6 +746,36 @@ class view:
         self._commands.append(
             f"viewer.setAmbientOcclusion({'true' if on else 'false'}, {_js_literal(quality)});"
         )
+        return self
+
+    def setAmbientOcclusionCache(self, frames: int | None = None, memory_frames: int | None = None) -> "view":
+        """Number of trajectory frames whose baked AO is kept: ``frames`` on the GPU, and
+        ``memory_frames`` more in main memory (loaded to the GPU again when they are shown).
+
+        None (default) keeps as many as fit in 256 MB on the GPU and in 512 MB of main memory;
+        ``memory_frames=0`` switches the main-memory tier off.
+        """
+        arg = "null" if frames is None else str(int(frames))
+        memory = "null" if memory_frames is None else str(int(memory_frames))
+        self._commands.append(f"viewer.setAmbientOcclusionCache({arg}, {memory});")
+        return self
+
+    def setMultisampling(self, samples: int | bool | None = None) -> "view":
+        """Multisample anti-aliasing of the edges of atoms, bonds and isosurfaces (default off).
+
+        Without an argument (or ``True``) the highest sample count available is used; a number asks
+        for that many samples per pixel, and ``False``, 0 or 1 switch it off. WebGPU has one
+        multisampled count, 4: any other number above 1 becomes 4.
+        """
+        if samples is None or samples is True:
+            arg = "true"
+        elif samples is False:
+            arg = "false"
+        else:
+            if int(samples) < 0:
+                raise ValueError("setMultisampling: the number of samples cannot be negative")
+            arg = str(int(samples))
+        self._commands.append(f"viewer.setMultisampling({arg});")
         return self
 
     def setHDR(
@@ -853,11 +910,12 @@ class view:
   }}
   var t0 = Date.now();
   (function wait() {{
-    if (window.iRASPA && (window.iRASPA.createViewer || window.iRASPA.Viewer)) return start();
+    // A load in progress comes first: it may be replacing an older library that is still on the page
     if (window.__iraspaLoad) {{
       window.__iraspaLoad.then(function() {{ window.iRASPA ? start() : fromCDN(); }}, fromCDN);
       return;
     }}
+    if (window.iRASPA && (window.iRASPA.createViewer || window.iRASPA.Viewer)) return start();
     // Another output of this notebook may still be loading the library: wait briefly before downloading it
     if (Date.now() - t0 < 2000) return setTimeout(wait, 50);
     fromCDN();

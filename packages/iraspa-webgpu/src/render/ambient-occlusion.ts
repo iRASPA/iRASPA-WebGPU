@@ -5,7 +5,7 @@ import {
   type Mat4,
 } from "../math/mat4";
 import type { Vec3 } from "../math/vec3";
-import { AO_ACCUMULATE_WGSL, AO_SHADOW_DEPTH_WGSL } from "./ao-shaders";
+import { AO_ACCUMULATE_WGSL, AO_SHADOW_DEPTH_WGSL, AO_STORE_WGSL } from "./ao-shaders";
 
 export type AOQuality = "low" | "medium" | "high";
 
@@ -35,6 +35,31 @@ export interface AOResources {
   patchSize: number;
   textureSize: number;
   enabled: boolean;
+}
+
+/**
+ * A baked atlas held in main memory: one byte per texel, row by row, with
+ * what is needed to make a texture of it again.
+ */
+export interface AOAtlasData {
+  data: Uint8Array;
+  patchNumber: number;
+  patchSize: number;
+  textureSize: number;
+}
+
+/**
+ * Format the occlusion is accumulated in while baking (the sum over the
+ * directions exceeds 1 and needs float blending).
+ */
+const ACCUMULATE_FORMAT: GPUTextureFormat = "r16float";
+/** Format of the atlas that is kept: the occlusion clamped to [0,1], 8 bits. */
+const ATLAS_FORMAT: GPUTextureFormat = "r8unorm";
+
+/** Memory of one baked atlas, on the GPU or in main memory (1 byte per texel). */
+export function aoAtlasBytes(atomCount: number): number {
+  const size = atlasTextureSize(atomCount);
+  return size * size;
 }
 
 function atlasTextureSize(atomCount: number): number {
@@ -121,6 +146,10 @@ export class AmbientOcclusionBaker {
   private device: GPUDevice;
   private shadowPipeline!: GPURenderPipeline;
   private accumulatePipeline!: GPURenderPipeline;
+  private storePipeline!: GPURenderPipeline;
+  /** Float target the directions are summed in, reused across bakes. */
+  private accumulateTexture: GPUTexture | null = null;
+  private accumulateSize = 0;
   private shadowUniformBuffer!: GPUBuffer;
   private atlasUniformBuffer!: GPUBuffer;
   private atomStorage!: GPUBuffer;
@@ -197,6 +226,7 @@ export class AmbientOcclusionBaker {
     const accumModule = this.device.createShaderModule({
       code: AO_ACCUMULATE_WGSL,
     });
+    const storeModule = this.device.createShaderModule({ code: AO_STORE_WGSL });
 
     const quadBufferLayout: GPUVertexBufferLayout = {
       arrayStride: 8,
@@ -235,7 +265,7 @@ export class AmbientOcclusionBaker {
         entryPoint: "fs_main",
         targets: [
           {
-            format: "rgba16float",
+            format: ACCUMULATE_FORMAT,
             blend: {
               color: {
                 operation: "add",
@@ -253,6 +283,88 @@ export class AmbientOcclusionBaker {
       },
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
+
+    this.storePipeline = this.device.createRenderPipeline({
+      layout: "auto",
+      vertex: {
+        module: storeModule,
+        entryPoint: "vs_main",
+        buffers: [quadBufferLayout],
+      },
+      fragment: {
+        module: storeModule,
+        entryPoint: "fs_main",
+        targets: [{ format: ATLAS_FORMAT }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+    });
+  }
+
+  private createAtlasTexture(textureSize: number): GPUTexture {
+    return this.device.createTexture({
+      size: [textureSize, textureSize],
+      format: ATLAS_FORMAT,
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC |
+        GPUTextureUsage.COPY_DST,
+    });
+  }
+
+  /**
+   * Copy a baked atlas to main memory. The texture may be destroyed right
+   * after this call: the copy is already queued on the GPU.
+   */
+  async read(res: AOResources): Promise<AOAtlasData> {
+    const size = res.textureSize;
+    // One byte per texel, and every atlas size is a multiple of the 256
+    // bytes a row must be aligned to.
+    const buffer = this.device.createBuffer({
+      size: size * size,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer(
+      { texture: res.texture },
+      { buffer, bytesPerRow: size, rowsPerImage: size },
+      [size, size],
+    );
+    this.device.queue.submit([enc.finish()]);
+    try {
+      await buffer.mapAsync(GPUMapMode.READ);
+      const data = new Uint8Array(buffer.getMappedRange()).slice();
+      buffer.unmap();
+      return {
+        data,
+        patchNumber: res.patchNumber,
+        patchSize: res.patchSize,
+        textureSize: size,
+      };
+    } finally {
+      buffer.destroy();
+    }
+  }
+
+  /** Make a texture again of an atlas that was kept in main memory. */
+  upload(atlas: AOAtlasData): AOResources {
+    const size = atlas.textureSize;
+    const texture = this.createAtlasTexture(size);
+    this.device.queue.writeTexture(
+      { texture },
+      atlas.data,
+      { bytesPerRow: size, rowsPerImage: size },
+      [size, size],
+    );
+    return {
+      texture,
+      view: texture.createView(),
+      sampler: this.aoSampler,
+      patchNumber: atlas.patchNumber,
+      patchSize: atlas.patchSize,
+      textureSize: size,
+      enabled: true,
+    };
   }
 
   disabledResources(): AOResources {
@@ -336,15 +448,19 @@ export class AmbientOcclusionBaker {
     }
     this.device.queue.writeBuffer(this.atomStorage, 0, atomData);
 
-    const aoTexture = this.device.createTexture({
-      size: [textureSize, textureSize],
-      format: "rgba16float",
-      usage:
-        GPUTextureUsage.RENDER_ATTACHMENT |
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.COPY_SRC,
-    });
-    const aoView = aoTexture.createView();
+    // The directions are summed in a float texture that is reused; what is
+    // kept is the 8-bit copy made of it at the end.
+    if (!this.accumulateTexture || this.accumulateSize !== textureSize) {
+      this.accumulateTexture?.destroy();
+      this.accumulateTexture = this.device.createTexture({
+        size: [textureSize, textureSize],
+        format: ACCUMULATE_FORMAT,
+        usage:
+          GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      this.accumulateSize = textureSize;
+    }
+    const aoView = this.accumulateTexture.createView();
 
     if (!this.shadowDepth || this.shadowDepthSize !== q.shadowSize) {
       this.shadowDepth?.destroy();
@@ -472,9 +588,37 @@ export class AmbientOcclusionBaker {
       this.device.queue.submit([enc.finish()]);
     }
 
+    const atlasTexture = this.createAtlasTexture(textureSize);
+    const atlasView = atlasTexture.createView();
+    {
+      const enc = this.device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: atlasView,
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+            loadOp: "clear",
+            storeOp: "store",
+          },
+        ],
+      });
+      pass.setPipeline(this.storePipeline);
+      pass.setBindGroup(
+        0,
+        this.device.createBindGroup({
+          layout: this.storePipeline.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: aoView }],
+        }),
+      );
+      pass.setVertexBuffer(0, this.quadVertexBuffer);
+      pass.draw(6);
+      pass.end();
+      this.device.queue.submit([enc.finish()]);
+    }
+
     return {
-      texture: aoTexture,
-      view: aoView,
+      texture: atlasTexture,
+      view: atlasView,
       sampler: this.aoSampler,
       patchNumber,
       patchSize,
@@ -491,5 +635,7 @@ export class AmbientOcclusionBaker {
     this.whiteTexture.destroy();
     this.shadowDepth?.destroy();
     this.shadowDepth = null;
+    this.accumulateTexture?.destroy();
+    this.accumulateTexture = null;
   }
 }

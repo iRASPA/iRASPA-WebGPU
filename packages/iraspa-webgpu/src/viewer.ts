@@ -54,12 +54,28 @@ import {
   type BondInstanceCPU,
   type IsoSurfaceCPU,
   WebGPURenderer,
+  JOINT_SPHERE_SCALE,
+  type AOBakeAtoms,
   type AOQuality,
 } from "./render/renderer";
+/**
+ * py3Dmol-style style spec: only the representations that are named are drawn.
+ * - `{ stick: {} }`: sticks, atoms and bonds the same radius (iRASPA licorice)
+ * - `{ sphere: {} }`: van der Waals spheres, no bonds (spacefill)
+ * - `{ sphere: { scale: 0.3 }, stick: { radius: 0.15 } }`: balls-and-sticks
+ */
 export type StyleSpec = {
-  sphere?: { scale?: number } | boolean;
+  /**
+   * Atom spheres: `radius` in Å for all atoms, or else the element radius
+   * times `scale` (default 1). The element radius is the van der Waals radius
+   * as in 3Dmol; `radii: "covalent"` selects the covalent radius (iRASPA).
+   */
+  sphere?: { scale?: number; radius?: number; radii?: "vdw" | "covalent" } | boolean;
+  /** Bond cylinders of `radius` Å (default 0.25, as in 3Dmol). */
   stick?: { radius?: number } | boolean;
+  /** Not in 3Dmol: same as `{ sphere: { scale } }`. */
   vdw?: boolean | { scale?: number };
+  /** Not in 3Dmol: same as `{ stick: { radius } }`. */
   licorice?: boolean | { radius?: number };
 };
 
@@ -80,6 +96,8 @@ export interface ViewerOptions {
   height?: number;
   background?: string;
   id?: string;
+  /** Multisample anti-aliasing, see Viewer.setMultisampling (default off). */
+  multisampling?: boolean | number;
 }
 
 export interface PickedAtom {
@@ -89,6 +107,19 @@ export interface PickedAtom {
   movieIndex: number;
   structureIndex: number;
   atomIndex: number;
+}
+
+interface DrawStyle {
+  sphereScale: number;
+  /** Radius for all atoms (Å) instead of element radius × sphereScale. */
+  sphereRadius: number | null;
+  /** Element radius is the covalent one (iRASPA) rather than van der Waals (3Dmol). */
+  covalent: boolean;
+  drawSpheres: boolean;
+  bondRadius: number;
+  drawBonds: boolean;
+  /** Sticks without spheres: atoms are drawn at the bond radius. */
+  licorice: boolean;
 }
 
 interface PickableAtom {
@@ -224,7 +255,11 @@ export class Viewer {
   private labelsEl: HTMLDivElement | null = null;
   private renderer: WebGPURenderer;
   private camera = new Camera();
-  private style: StyleSpec = { sphere: { scale: 0.25 }, stick: { radius: 0.12 } };
+  // iRASPA default (balls-and-sticks): covalent radius × 0.7, bond radius 0.15.
+  private style: StyleSpec = {
+    sphere: { scale: 0.7, radii: "covalent" },
+    stick: { radius: 0.15 },
+  };
   private colorScheme: ColorSchemeName = "jmol";
   private showUnitCell = false;
   /** iRASPA unitCellScaleFactor — multiplies 0.0025×max(AABB) frame radius */
@@ -235,6 +270,9 @@ export class Viewer {
   private showToolbar = true;
   private ambientOcclusion = false;
   private aoQuality: AOQuality = "medium";
+  private aoPrebakeRunning = false;
+  private aoPrebakeAgain = false;
+  private destroyed = false;
   /** CPU/GPU isosurface mesh cache keyed by volume+isolevel. */
   private isoMeshCache = new Map<string, IsosurfaceMesh>();
   private isoRemeshToken = 0;
@@ -303,6 +341,9 @@ export class Viewer {
     if (options.background) {
       this.renderer.background = parseColor(options.background);
     }
+    if (options.multisampling !== undefined) {
+      this.setMultisampling(options.multisampling);
+    }
     this.ensureHud();
     this.ensureAxes();
     this.ensureMovieLabels();
@@ -313,6 +354,7 @@ export class Viewer {
       this.initialized = true;
       this.bindInput();
       this.rebuildGpu();
+      this.scheduleAOPrebake();
       this.refreshPlaybackUi();
       this.loop();
     });
@@ -440,9 +482,12 @@ export class Viewer {
       i = Math.max(0, Math.min(i, n - 1));
     }
     this.sceneList.setSelectedFrameIndex(i);
-    // Frame scrub: update GPU instances without rebaking AO every frame
+    // AO is object-space: each frame has its own atlas, cached by frame index
+    // (prebaked in the background, or baked at the next render on a miss).
+    this.renderer.setAmbientOcclusionFrame(i);
     if (this.initialized) {
       this.rebuildGpu();
+      this.scheduleAOPrebake();
       this.needsRender = true;
     } else {
       this.scheduleRebuild();
@@ -530,7 +575,6 @@ export class Viewer {
     if (this.frameCount() <= 1) return this;
     this.stop(); // ensure no prior loop
     this.playing = true;
-    this.renderer.setAmbientOcclusionSuppressed(true);
     this.playGeneration += 1;
     const generation = this.playGeneration;
     this.lastFrameTime = performance.now();
@@ -567,11 +611,6 @@ export class Viewer {
       this.playRaf = null;
     }
     if (this.playBtn) this.playBtn.textContent = "Play";
-    this.renderer.setAmbientOcclusionSuppressed(false);
-    if (this.ambientOcclusion) {
-      this.renderer.invalidateAmbientOcclusion();
-      this.needsRender = true;
-    }
     return this;
   }
 
@@ -593,8 +632,22 @@ export class Viewer {
     return this.clear();
   }
 
-  setStyle(style: StyleSpec): this {
-    this.style = style;
+  /**
+   * py3Dmol-style: `setStyle(style)` or `setStyle(selection, style)`. The style
+   * applies to all atoms; only an empty selection (`{}`) is accepted. Use
+   * setAtomStyle for per-atom colour, radius and visibility.
+   */
+  setStyle(style: StyleSpec): this;
+  setStyle(selection: Record<string, never> | null, style: StyleSpec): this;
+  setStyle(a: StyleSpec | Record<string, never> | null, b?: StyleSpec): this {
+    let style = a as StyleSpec;
+    if (b !== undefined) {
+      if (a && Object.keys(a).length > 0) {
+        throw new Error("setStyle: atom selections are not supported, use setAtomStyle");
+      }
+      style = b;
+    }
+    this.style = style ?? {};
     this.scheduleRebuild();
     return this;
   }
@@ -635,10 +688,10 @@ export class Viewer {
   }
 
   /**
-   * Apply an iRASPA-QT representation style preset.
-   * - default: balls-and-sticks
+   * Apply an iRASPA representation style preset (sizes as in iRASPA).
+   * - default: balls-and-sticks, atoms = covalent radius × 0.7, bonds 0.15 Å
    * - fancy: VDW + ambient occlusion + soft ambient lighting (desaturated)
-   * - licorice: bonds only
+   * - licorice: atoms and bonds the same radius (0.25 Å)
    */
   setRepresentationStyle(style: RepresentationStyle): this {
     const name = style.toLowerCase() as RepresentationStyle;
@@ -665,7 +718,7 @@ export class Viewer {
     }
     if (name === "licorice") {
       this.colorScheme = "jmol";
-      this.style = { licorice: { radius: 0.15 } };
+      this.style = { licorice: { radius: 0.25 } };
       this.renderer.setLighting({
         ambient: 0.25,
         diffuse: 0.85,
@@ -684,7 +737,7 @@ export class Viewer {
     }
     // defaultStyle — Jmol, balls-and-sticks, HDR on @ 1.5
     this.colorScheme = "jmol";
-    this.style = { sphere: { scale: 0.7 }, stick: { radius: 0.15 } };
+    this.style = { sphere: { scale: 0.7, radii: "covalent" }, stick: { radius: 0.15 } };
     this.renderer.setLighting({
       ambient: 0.2,
       diffuse: 1.0,
@@ -749,7 +802,7 @@ export class Viewer {
     this.ambientOcclusion = on;
     if (quality) this.aoQuality = quality;
     this.renderer.setAmbientOcclusion(on, this.aoQuality);
-    if (on) this.renderer.invalidateAmbientOcclusion();
+    this.scheduleAOPrebake();
     this.needsRender = true;
     this.syncToolbar();
     return this;
@@ -758,9 +811,52 @@ export class Viewer {
   setAmbientOcclusionQuality(quality: AOQuality): this {
     this.aoQuality = quality;
     this.renderer.setAmbientOcclusionQuality(quality);
-    if (this.ambientOcclusion) this.renderer.invalidateAmbientOcclusion();
+    this.scheduleAOPrebake();
     this.needsRender = true;
     return this;
+  }
+
+  /**
+   * Number of movie frames whose baked ambient occlusion is kept, so that
+   * playback and scrubbing do not rebake. There are two tiers: `frames` are
+   * kept as textures on the GPU (showing one costs nothing), and the frames
+   * that no longer fit there are kept in main memory, `memoryFrames` of them
+   * (showing one uploads it, far cheaper than baking). Frames are baked in
+   * the background after loading; beyond both limits the least recently used
+   * ones are dropped and rebaked on demand. null (default) = as many as fit
+   * in 256 MB on the GPU and 512 MB in main memory (one frame takes 0.25 MB
+   * below 256 atoms, 1 MB below 1024, 4 MB below 65536, 16 MB above);
+   * memoryFrames 0 switches the main-memory tier off, and leaving it out
+   * keeps its setting.
+   */
+  setAmbientOcclusionCache(frames: number | null, memoryFrames?: number | null): this {
+    this.renderer.setAmbientOcclusionCacheSize(frames, memoryFrames);
+    this.scheduleAOPrebake();
+    return this;
+  }
+
+  /**
+   * Multisample anti-aliasing of the edges of atoms, bonds and isosurfaces.
+   * - no argument or `true`: on, with the highest sample count available
+   * - a number: that many samples per pixel
+   * - `false`, 0 or 1: off (the default)
+   * WebGPU has one multisampled count, 4: any other number above 1 becomes 4.
+   * See multisampling() for the count in use.
+   */
+  setMultisampling(samples: boolean | number = true): this {
+    const requested =
+      samples === true ? this.renderer.maxSampleCount() : samples === false ? 1 : samples;
+    if (!Number.isFinite(requested) || requested < 0) {
+      throw new Error(`setMultisampling: invalid number of samples ${samples}`);
+    }
+    this.renderer.setSampleCount(Math.floor(requested));
+    this.needsRender = true;
+    return this;
+  }
+
+  /** Samples per pixel in use (1 = no multisampling). */
+  multisampling(): number {
+    return this.renderer.getSampleCount();
   }
 
   /**
@@ -1455,16 +1551,185 @@ export class Viewer {
     if (!this.initialized) {
       void this.initPromise.then(() => {
         this.rebuildGpu();
-        if (this.ambientOcclusion) this.renderer.invalidateAmbientOcclusion();
+        this.renderer.invalidateAmbientOcclusion();
+        this.scheduleAOPrebake();
         this.needsRender = true;
       });
       return;
     }
     this.rebuildGpu();
-    if (this.ambientOcclusion && !this.playing) {
-      this.renderer.invalidateAmbientOcclusion();
-    }
+    this.renderer.invalidateAmbientOcclusion();
+    this.scheduleAOPrebake();
     this.needsRender = true;
+  }
+
+  /**
+   * Bake the AO of the frames following the current one in the background,
+   * one frame at a time, as far as the cache reaches. Safe to call often: a
+   * running pass restarts from the then-current frame.
+   */
+  private scheduleAOPrebake(): void {
+    if (!this.initialized || !this.ambientOcclusion) return;
+    if (this.aoPrebakeRunning) {
+      this.aoPrebakeAgain = true;
+      return;
+    }
+    this.aoPrebakeRunning = true;
+    void this.runAOPrebake().finally(() => {
+      this.aoPrebakeRunning = false;
+    });
+  }
+
+  private async runAOPrebake(): Promise<void> {
+    do {
+      this.aoPrebakeAgain = false;
+      // Let the frame on screen render (and bake) first.
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      if (this.destroyed || !this.ambientOcclusion) return;
+      const n = this.frameCount();
+      if (n <= 1) continue;
+      const count = Math.min(n, this.renderer.ambientOcclusionCacheCapacity());
+      const start = this.currentFrameIndex();
+      // The frames from the current one on go to the GPU ...
+      let k = 0;
+      for (; k < count && !this.aoPrebakeAgain; k++) {
+        const frame = (start + k) % n;
+        if (this.renderer.touchAmbientOcclusionFrame(frame)) continue;
+        // Atoms are collected and baked in one go, so the atlas always
+        // matches the scene state the cache currently stands for.
+        if (!this.renderer.prebakeAmbientOcclusion(frame, () => this.aoAtomsForFrame(frame))) {
+          break;
+        }
+        await this.renderer.gpuIdle();
+        if (this.destroyed || !this.ambientOcclusion) return;
+      }
+      // ... and the ones after those, as far as they fit, to main memory.
+      if (k < count) continue;
+      const total = Math.min(n, count + this.renderer.ambientOcclusionMemoryCapacity());
+      for (; k < total && !this.aoPrebakeAgain; k++) {
+        const frame = (start + k) % n;
+        if (this.renderer.ambientOcclusionFrameTier(frame) !== null) continue;
+        if (!this.renderer.prebakeAmbientOcclusionToMemory(frame, () => this.aoAtomsForFrame(frame))) {
+          break;
+        }
+        await this.renderer.gpuIdle();
+        if (this.destroyed || !this.ambientOcclusion) return;
+      }
+    } while (this.aoPrebakeAgain);
+  }
+
+  /**
+   * The spheres that receive AO at a given frame, in the order rebuildGpu
+   * emits them (the atlas is indexed by that order).
+   */
+  private aoAtomsForFrame(frameIndex: number): AOBakeAtoms[] {
+    const out: AOBakeAtoms[] = [];
+    const draw = this.resolveDrawStyle();
+    const highlighted = this.highlightedAtomKeys();
+    let index = 0; // movieIndex and structureIndex advance together
+    for (const row of this.sceneList.selectedRenderStructures(frameIndex)) {
+      for (const { movie, structure: s } of row) {
+        const replicaList = s.cell
+          ? [...iterReplicaIndices(s.replicas)]
+          : ([[0, 0, 0]] as [number, number, number][]);
+        for (const [ri, rj, rk] of replicaList) {
+          const lat = s.cell
+            ? latticeTranslation(s.cell, ri, rj, rk)
+            : ([0, 0, 0] as Vec3);
+          s.atoms.forEach((a, atomIndex) => {
+            if (this.isAtomHidden(a)) return;
+            const radius = this.atomSphereRadius(
+              a,
+              highlighted.has(`${index}:${index}:${atomIndex}`),
+              draw,
+            );
+            if (radius <= 0) return;
+            out.push({
+              position: worldPosition(add(a.position, lat), movie.origin),
+              radius,
+            });
+          });
+        }
+        index++;
+      }
+    }
+    return out;
+  }
+
+  private isAtomHidden(a: Structure["atoms"][number]): boolean {
+    return !!a.hidden || (this.hideHydrogens && a.element === "H");
+  }
+
+  /** Sphere/stick sizes implied by the current style (py3Dmol semantics). */
+  private resolveDrawStyle(): DrawStyle {
+    const { sphere, stick, vdw, licorice } = this.style;
+    const draw: DrawStyle = {
+      sphereScale: 1,
+      sphereRadius: null,
+      covalent: false,
+      drawSpheres: false,
+      bondRadius: 0.25,
+      drawBonds: false,
+      licorice: false,
+    };
+    if (vdw) {
+      draw.drawSpheres = true;
+      if (typeof vdw === "object" && vdw.scale != null) draw.sphereScale = vdw.scale;
+    } else if (licorice) {
+      draw.drawBonds = true;
+      if (typeof licorice === "object" && licorice.radius != null) {
+        draw.bondRadius = licorice.radius;
+      }
+    } else {
+      if (sphere) {
+        draw.drawSpheres = true;
+        if (typeof sphere === "object") {
+          if (sphere.scale != null) draw.sphereScale = sphere.scale;
+          if (sphere.radius != null) draw.sphereRadius = sphere.radius;
+          draw.covalent = sphere.radii === "covalent";
+        }
+      }
+      if (stick) {
+        draw.drawBonds = true;
+        if (typeof stick === "object" && stick.radius != null) draw.bondRadius = stick.radius;
+      }
+    }
+    draw.licorice = draw.drawBonds && !draw.drawSpheres;
+    return draw;
+  }
+
+  /** Radius of the sphere drawn for an atom; 0 if the style draws none. */
+  private atomSphereRadius(
+    a: Structure["atoms"][number],
+    highlighted: boolean,
+    draw: DrawStyle,
+  ): number {
+    const grow = highlighted ? 1.35 : 1;
+    // Sticks only: the sphere just rounds off the joints and ends of the bonds.
+    if (draw.licorice) return draw.bondRadius * JOINT_SPHERE_SCALE * grow;
+    if (!draw.drawSpheres) return 0;
+    if (a.radius != null) return Math.max(a.radius, 0.05) * grow;
+    const el = getElement(a.element);
+    const radius =
+      draw.sphereRadius ?? (draw.covalent ? el.covalent : el.vdw) * draw.sphereScale;
+    // A ball must not be thinner than its sticks, or the flat cylinder ends
+    // stick out past it.
+    const min = draw.drawBonds ? draw.bondRadius * JOINT_SPHERE_SCALE : 0.05;
+    return Math.max(radius, min) * grow;
+  }
+
+  /** Keys (movie:structure:atom) of the atoms drawn highlighted. */
+  private highlightedAtomKeys(): Set<string> {
+    const picks = this.measurePair
+      ? this.measurePair
+      : this.measureAnchor
+        ? [this.measureAnchor]
+        : this.lastPicked
+          ? [this.lastPicked]
+          : [];
+    return new Set(
+      picks.map((p) => `${p.movieIndex}:${p.structureIndex}:${p.atomIndex}`),
+    );
   }
 
   private computeBounds(options: { allFrames?: boolean } = {}): BoundingBox {
@@ -1532,76 +1797,23 @@ export class Viewer {
     const isosurfaces: IsoSurfaceCPU[] = [];
     this.pickables = [];
 
-    const sphereStyle = this.style.sphere;
-    const stickStyle = this.style.stick;
-    const vdw = this.style.vdw;
-    const licorice = this.style.licorice;
-
-    let sphereScale = 0.25;
-    let drawSpheres = true;
-    let bondRadius = 0.12;
-    let drawBonds = true;
-
-    if (vdw) {
-      sphereScale = typeof vdw === "object" && vdw.scale != null ? vdw.scale : 1;
-      drawBonds = false;
-      drawSpheres = true;
-    } else if (licorice) {
-      drawSpheres = false;
-      bondRadius =
-        typeof licorice === "object" && licorice.radius != null
-          ? licorice.radius
-          : 0.15;
-      drawBonds = true;
-    } else {
-      if (sphereStyle === false) drawSpheres = false;
-      else if (typeof sphereStyle === "object" && sphereStyle.scale != null) {
-        sphereScale = sphereStyle.scale;
-      }
-      if (stickStyle === false) drawBonds = false;
-      else if (typeof stickStyle === "object" && stickStyle.radius != null) {
-        bondRadius = stickStyle.radius;
-      }
-    }
+    // Sphere sizes come from the helpers aoAtomsForFrame also uses: the AO
+    // atlas of a frame must be baked from exactly the spheres drawn here.
+    const draw = this.resolveDrawStyle();
+    const { bondRadius, drawBonds, licorice } = draw;
 
     let movieIndex = 0;
     let structureIndex = 0;
 
     const highlightKey = (m: number, s: number, a: number) => `${m}:${s}:${a}`;
-    const highlighted = new Set<string>();
-    if (this.measurePair) {
-      for (const p of this.measurePair) {
-        highlighted.add(highlightKey(p.movieIndex, p.structureIndex, p.atomIndex));
-      }
-    } else if (this.measureAnchor) {
-      highlighted.add(
-        highlightKey(
-          this.measureAnchor.movieIndex,
-          this.measureAnchor.structureIndex,
-          this.measureAnchor.atomIndex,
-        ),
-      );
-    } else if (this.lastPicked) {
-      highlighted.add(
-        highlightKey(
-          this.lastPicked.movieIndex,
-          this.lastPicked.structureIndex,
-          this.lastPicked.atomIndex,
-        ),
-      );
-    }
+    const highlighted = this.highlightedAtomKeys();
 
     for (const row of this.sceneList.selectedRenderStructures()) {
       for (const { movie, structure: s } of row) {
         const o = movie.origin;
         const hidden = new Set<number>();
         for (let atomIndex = 0; atomIndex < s.atoms.length; atomIndex++) {
-          if (
-            s.atoms[atomIndex].hidden ||
-            (this.hideHydrogens && s.atoms[atomIndex].element === "H")
-          ) {
-            hidden.add(atomIndex);
-          }
+          if (this.isAtomHidden(s.atoms[atomIndex])) hidden.add(atomIndex);
         }
         const replicaList = s.cell
           ? [...iterReplicaIndices(s.replicas)]
@@ -1614,30 +1826,19 @@ export class Viewer {
 
           s.atoms.forEach((a, atomIndex) => {
             if (hidden.has(atomIndex)) return;
-            const el = getElement(a.element);
             const pos = worldPosition(add(a.position, lat), o);
             const isHi = highlighted.has(
               highlightKey(movieIndex, structureIndex, atomIndex),
             );
-            let radius = 0;
-            let color: [number, number, number] =
-              a.color ?? elementColor(a.element, this.colorScheme);
-            if (licorice) {
-              radius = bondRadius * (isHi ? 1.35 : 1);
+            const radius = this.atomSphereRadius(a, isHi, draw);
+            if (radius > 0) {
               atoms.push({
                 position: pos,
-                color: isHi ? [1, 0.85, 0.15] : color,
+                color: isHi
+                  ? [1, 0.85, 0.15]
+                  : (a.color ?? elementColor(a.element, this.colorScheme)),
                 radius,
               });
-            } else if (drawSpheres) {
-              radius =
-                a.radius ?? (vdw ? el.vdw * sphereScale : el.covalent * sphereScale);
-              radius = Math.max(radius, 0.05);
-              if (isHi) {
-                radius *= 1.35;
-                color = [1, 0.85, 0.15];
-              }
-              atoms.push({ position: pos, color, radius });
             }
             // All replicas are pickable (same atomIndex; world position differs)
             if (radius > 0) {
@@ -1708,7 +1909,7 @@ export class Viewer {
             atoms.push({
               position: worldPosition(c, o),
               color: cellColor,
-              radius: r,
+              radius: r * JOINT_SPHERE_SCALE,
               receiveAO: false,
             });
           }
@@ -1721,8 +1922,9 @@ export class Viewer {
             { v: s.cell.b, color: [0.2, 0.75, 0.25] },
             { v: s.cell.c, color: [0.2, 0.45, 0.95] },
           ];
-          const tipR = 0.14;
           const shaftR = 0.07;
+          // Same radius as the shafts: the spheres only round off the ends.
+          const tipR = shaftR * JOINT_SPHERE_SCALE;
           for (const ax of axes) {
             const tip = worldPosition(ax.v, o);
             bonds.push({
@@ -1743,7 +1945,7 @@ export class Viewer {
           atoms.push({
             position: origin,
             color: [0.15, 0.15, 0.15],
-            radius: tipR * 0.85,
+            radius: tipR,
             receiveAO: false,
           });
         }
@@ -1808,6 +2010,7 @@ export class Viewer {
 
     this.renderer.setAtoms(atoms);
     this.renderer.setBonds(bonds);
+    this.camera.setSceneBounds(this.computeBounds());
     this.renderer.setIsosurfaces(isosurfaces);
   }
 
@@ -1982,6 +2185,7 @@ export class Viewer {
   };
 
   destroy(): void {
+    this.destroyed = true;
     this.stop();
     cancelAnimationFrame(this.raf);
     this.hud?.remove();
