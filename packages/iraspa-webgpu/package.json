@@ -1,6 +1,6 @@
 {
   "name": "iraspa-webgpu",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "WebGPU crystallographic viewer inspired by iRASPA",
   "keywords": [
     "webgpu",
